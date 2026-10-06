@@ -39,18 +39,48 @@ if hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
+import requests
+try:
+    import urllib3
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+except Exception:
+    pass
+
 import polars as pl
 from bs4 import BeautifulSoup
 from patchright.async_api import async_playwright
 
 
 # ---------------------------------------------------------------------
-# Configuration
+# Configuration & Environment
 # ---------------------------------------------------------------------
 SCRIPT_DIR = Path(__file__).parent.resolve()
 PROJECT_ROOT = SCRIPT_DIR.parent.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+PY_DIR = SCRIPT_DIR.parent
+
+for p in [str(PROJECT_ROOT), str(PY_DIR)]:
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+# Load environment variables (.env)
+ENV_PATH = PROJECT_ROOT / ".env"
+try:
+    from dotenv import load_dotenv
+    if ENV_PATH.exists():
+        load_dotenv(dotenv_path=ENV_PATH)
+    else:
+        load_dotenv()
+except ImportError:
+    if ENV_PATH.exists():
+        try:
+            with open(ENV_PATH, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#") and "=" in line:
+                        k, v = line.split("=", 1)
+                        os.environ.setdefault(k.strip(), v.strip().strip("'\""))
+        except Exception:
+            pass
 
 try:
     from py.supabase_sink import sink_to_supabase
@@ -66,6 +96,203 @@ OUTPUT_DIR.mkdir(exist_ok=True)
 today_date = datetime.datetime.now().strftime("%Y-%m-%d")
 print(f"Today is {today_date}")
 print(f"Output directory: {OUTPUT_DIR}")
+
+
+# ---------------------------------------------------------------------
+# Supabase 'price_catalog' Integration Helpers
+# ---------------------------------------------------------------------
+def verify_supabase_connection() -> bool:
+    """
+    Verifies that Supabase credentials are valid and the 'price_catalog' table is accessible.
+    """
+    if sink_to_supabase is None:
+        print("⚠️ [Supabase Warning] sink_to_supabase module is not available. Database sink disabled.")
+        return False
+
+    supabase_url = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+    supabase_key = (os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_KEY") or "").strip()
+    has_rest = bool(supabase_url and supabase_key)
+    has_pg = bool((os.getenv("DATABASE_URL") or "").strip() or (os.getenv("SUPABASE_DB_PASSWORD") or "").strip())
+
+    if not has_rest and not has_pg:
+        print("⚠️ [Supabase Warning] No credentials found in .env or environment. Sinking to 'price_catalog' will be skipped.")
+        return False
+
+    if has_rest:
+        headers = {"apikey": supabase_key, "Authorization": f"Bearer {supabase_key}"}
+        endpoint = f"{supabase_url}/rest/v1/price_catalog?limit=1"
+        try:
+            try:
+                r = requests.get(endpoint, headers=headers, timeout=10)
+            except (requests.exceptions.SSLError, requests.exceptions.ConnectionError):
+                r = requests.get(endpoint, headers=headers, timeout=10, verify=False)
+
+            if r.status_code in (200, 206):
+                print(f"✅ [Supabase] Connection verified. Target table: 'price_catalog' ({supabase_url})")
+                return True
+            else:
+                print(f"⚠️ [Supabase Warning] 'price_catalog' ping returned HTTP {r.status_code}: {r.text[:150]}")
+                return False
+        except Exception as e:
+            print(f"⚠️ [Supabase Warning] Failed to reach Supabase REST endpoint: {e}")
+            return False
+
+    return True
+
+
+def fetch_today_sunk_product_names(retailer: str = "Tops", target_date: str = today_date) -> set[str]:
+    """
+    Fetches product names already saved in 'price_catalog' for today and this retailer.
+    This enables idempotent, resumable scraping and eliminates duplicate rows.
+    """
+    supabase_url = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+    supabase_key = (os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_KEY") or "").strip()
+    if not supabase_url or not supabase_key:
+        return set()
+
+    headers = {"apikey": supabase_key, "Authorization": f"Bearer {supabase_key}"}
+    existing_names = set()
+    offset = 0
+    limit = 1000
+
+    while True:
+        endpoint = (
+            f"{supabase_url}/rest/v1/price_catalog"
+            f"?retailer=eq.{retailer}&date=eq.{target_date}"
+            f"&select=name&limit={limit}&offset={offset}"
+        )
+        try:
+            try:
+                r = requests.get(endpoint, headers=headers, timeout=15)
+            except (requests.exceptions.SSLError, requests.exceptions.ConnectionError):
+                r = requests.get(endpoint, headers=headers, timeout=15, verify=False)
+
+            if not r.ok:
+                print(f"⚠️ [Supabase Warning] Could not fetch existing records (HTTP {r.status_code}): {r.text[:100]}")
+                break
+            data = r.json()
+            if not data:
+                break
+            for row in data:
+                n = row.get("name")
+                if n:
+                    existing_names.add(str(n).strip())
+            if len(data) < limit:
+                break
+            offset += limit
+        except Exception as e:
+            print(f"⚠️ [Supabase Warning] Error while fetching today's records: {e}")
+            break
+
+    if existing_names:
+        print(f"📊 [Supabase] Found {len(existing_names)} existing '{retailer}' product(s) in 'price_catalog' for {target_date}.")
+    else:
+        print(f"📊 [Supabase] 0 existing records found in 'price_catalog' for {retailer} on {target_date}.")
+
+    return existing_names
+
+
+CATALOG_SCHEMA = {
+    "date": pl.String,
+    "retailer": pl.String,
+    "brand": pl.String,
+    "name": pl.String,
+    "volume": pl.Float64,
+    "unit": pl.String,
+    "pack": pl.String,
+    "original_price": pl.Float64,
+    "promotion_price": pl.Float64,
+    "condition": pl.String,
+}
+
+
+def prepare_catalog_dataframe(items: list[dict], retailer: str = "Tops") -> pl.DataFrame:
+    """
+    Cleans, prices, and transforms product dictionaries into CATALOG_COLUMNS schema.
+    Validates destination schema and casts datatypes explicitly.
+    """
+    if not items:
+        return pl.DataFrame(schema=CATALOG_SCHEMA)
+
+    df_raw = pl.DataFrame(items)
+    df_prep = re_evaluate_price(df_raw)
+    df_transformed = parse_product_names(df_prep, retailer)
+
+    # 1. Cast and align with CATALOG_SCHEMA types (matching destination 'price_catalog')
+    cast_exprs = []
+    for col, dtype in CATALOG_SCHEMA.items():
+        if col not in df_transformed.columns:
+            cast_exprs.append(pl.lit(None).cast(dtype).alias(col))
+        elif dtype == pl.Float64:
+            cast_exprs.append(pl.col(col).cast(pl.Float64, strict=False).alias(col))
+        else:
+            cast_exprs.append(pl.col(col).cast(pl.String).str.strip_chars().alias(col))
+
+    # 2. Filter out empty or corrupted records and deduplicate
+    df_final = (
+        df_transformed
+        .with_columns(cast_exprs)
+        .select(list(CATALOG_SCHEMA.keys()))
+        .filter(
+            pl.col("name").is_not_null()
+            & (pl.col("name").str.strip_chars().str.len_chars() >= 3)
+            & pl.col("retailer").is_not_null()
+            & pl.col("date").is_not_null()
+        )
+        .unique(subset=["name"], maintain_order=True)
+    )
+
+    print(f"🔍 [Catalog Schema Check] Verified {len(df_final)} item(s) matching destination schema ({len(CATALOG_SCHEMA)} columns, datatypes confirmed).")
+    return df_final
+
+
+def sync_batch_to_supabase(
+    batch_items: list[dict],
+    session_sunk_names: set[str],
+    retailer: str = "Tops"
+) -> int:
+    """
+    Appends newly scraped items directly into Supabase 'price_catalog'.
+    
+    IMPORTANT: This is strictly an APPEND operation (PostgREST POST / SQL INSERT).
+    It NEVER drops, truncates, deletes, or overwrites existing rows in the database.
+    
+    session_sunk_names tracks items already inserted during THIS scrape session
+    to prevent duplicate insertions from overlapping subcategories (e.g. Laundry vs Detergent).
+    
+    Returns: count of newly appended records.
+    """
+    if not sink_to_supabase or not batch_items:
+        return 0
+
+    # Filter out items already appended in this session
+    candidates = [it for it in batch_items if it.get("name") and str(it["name"]).strip() not in session_sunk_names]
+    if not candidates:
+        return 0
+
+    df_to_sink = prepare_catalog_dataframe(candidates, retailer)
+    if df_to_sink.is_empty():
+        return 0
+
+    # Ensure no duplicates with session-sunk items after name normalization
+    df_to_sink = df_to_sink.filter(~pl.col("name").is_in(list(session_sunk_names)))
+    if df_to_sink.is_empty():
+        return 0
+
+    row_count = len(df_to_sink)
+    try:
+        ok = sink_to_supabase(df_to_sink, "price_catalog")
+        if ok:
+            for n in df_to_sink["name"].to_list():
+                session_sunk_names.add(str(n).strip())
+            print(f"📥 [Supabase Append] Appended {row_count} new item(s) to 'price_catalog'. (Session total: {len(session_sunk_names)})")
+            return row_count
+        else:
+            print(f"❌ [Supabase Append] Failed to append {row_count} item(s) to 'price_catalog'.")
+            return 0
+    except Exception as e:
+        print(f"❌ [Supabase Append Error] Exception during append operation: {e}")
+        return 0
 
 # Use system Chrome to avoid Playwright browser download SSL issues
 USE_SYSTEM_CHROME = os.getenv("USE_SYSTEM_CHROME", "true").lower() == "true"
@@ -616,13 +843,17 @@ async def scrape_single_category_url(
 # ---------------------------------------------------------------------
 # Full Catalog Scraper (With Subcategory Expansion & Deduplication)
 # ---------------------------------------------------------------------
-async def scrape_tops_entire_catalog(root_urls: list) -> pl.DataFrame:
+async def scrape_tops_entire_catalog(
+    root_urls: list,
+    on_batch_extracted=None
+) -> pl.DataFrame:
     """
     Scrapes the entire Tops catalog:
     1. Opens each root category URL.
     2. Auto-discovers all subcategories under it (e.g. Fabric Softener, Liquid Detergent, etc.).
     3. Scrapes every subcategory through all paginated pages.
     4. Deduplicates across overlapping subcategories.
+    5. Triggers on_batch_extracted callback after each category/subcategory for real-time incremental sinking.
     """
     all_unique_products = []
     global_seen_names = set()
@@ -635,12 +866,20 @@ async def scrape_tops_entire_catalog(root_urls: list) -> pl.DataFrame:
         # Step 1: Scrape the root category and extract its subcategories
         root_items, subcats = await scrape_single_category_url(root_url)
 
+        new_root_items = []
         for it in root_items:
             if it["name"] not in global_seen_names:
                 global_seen_names.add(it["name"])
                 all_unique_products.append(it)
+                new_root_items.append(it)
 
         print(f"\nRoot Category '{root_url}' scraped: {len(all_unique_products)} items so far.")
+
+        if on_batch_extracted and new_root_items:
+            try:
+                on_batch_extracted(new_root_items)
+            except Exception as e:
+                print(f"  ⚠️ Warning in on_batch_extracted callback: {e}")
 
         # Step 2: If subcategories exist, scrape each subcategory to guarantee full inventory
         if subcats:
@@ -649,14 +888,20 @@ async def scrape_tops_entire_catalog(root_urls: list) -> pl.DataFrame:
                 print(f"\n>> [{s_idx}/{len(subcats)}] Scraping Subcategory: {sub_url}")
                 sub_items, _ = await scrape_single_category_url(sub_url)
 
-                added = 0
+                new_sub_items = []
                 for it in sub_items:
                     if it["name"] not in global_seen_names:
                         global_seen_names.add(it["name"])
                         all_unique_products.append(it)
-                        added += 1
+                        new_sub_items.append(it)
 
-                print(f"  ↳ Subcategory finished: {added} new unique items added (Running Total: {len(all_unique_products)})")
+                print(f"  ↳ Subcategory finished: {len(new_sub_items)} new unique items added (Running Total: {len(all_unique_products)})")
+
+                if on_batch_extracted and new_sub_items:
+                    try:
+                        on_batch_extracted(new_sub_items)
+                    except Exception as e:
+                        print(f"  ⚠️ Warning in on_batch_extracted callback: {e}")
 
     df_raw = pl.DataFrame(all_unique_products)
     return df_raw
@@ -726,8 +971,8 @@ def parse_product_names(df: pl.DataFrame, shop_name: str = "Tops") -> pl.DataFra
     return df.with_columns([
         pl.lit(today_date).cast(pl.String).alias("date"),
         pl.lit(shop_name).cast(pl.String).alias("retailer"),
-        pl.col("name").str.split(" ").list.first().cast(pl.String).alias("brand"),
-        pl.col("name").cast(pl.String).alias("name"),
+        pl.col("name").str.strip_chars().str.split(" ").list.first().cast(pl.String).alias("brand"),
+        pl.col("name").str.strip_chars().cast(pl.String).alias("name"),
         pl.col("name")
           .str.extract(quant_unit_pattern, 1)
           .cast(pl.Float64, strict=False)
@@ -735,16 +980,18 @@ def parse_product_names(df: pl.DataFrame, shop_name: str = "Tops") -> pl.DataFra
         pl.col("name")
           .str.extract(quant_unit_pattern, 2)
           .str.to_uppercase()
+          .str.strip_chars()
           .cast(pl.String)
           .alias("unit"),
         pl.col("name")
           .str.extract(pack_pattern, 1)
           .str.to_uppercase()
+          .str.strip_chars()
           .cast(pl.String)
           .alias("pack"),
         pl.col("original_price").cast(pl.Float64, strict=False).alias("original_price"),
         pl.col("promotion_price").cast(pl.Float64, strict=False).alias("promotion_price"),
-        pl.col("condition").cast(pl.String).alias("condition"),
+        pl.col("condition").cast(pl.String).str.strip_chars().alias("condition"),
     ])
 
 
@@ -759,7 +1006,7 @@ default_category_urls = [
 # ---------------------------------------------------------------------
 # Main Pipeline
 # ---------------------------------------------------------------------
-async def run_pipeline(urls: list = None):
+async def run_pipeline(urls: list = None, enable_sink: bool = True):
     print("=" * 70)
     print("Tops Entire Category Scraper (Full Subcategory Expansion & Inventory)")
     print("=" * 70)
@@ -770,34 +1017,64 @@ async def run_pipeline(urls: list = None):
     for u in target_urls:
         print(f"  - {u}")
 
-    raw_df = await scrape_tops_entire_catalog(target_urls)
+    # Step 1: Pre-flight check for Supabase 'price_catalog' sink
+    supabase_ready = False
+    session_sunk_names = set()
+    total_appended = 0
+
+    if enable_sink:
+        print("\n--- Verifying Supabase 'price_catalog' Readiness ---")
+        supabase_ready = verify_supabase_connection()
+        if supabase_ready:
+            print("ℹ️ Mode: APPEND ONLY (All records will be inserted as new rows; no existing data is replaced or modified).")
+
+    # Step 2: Incremental batch append callback (strictly inserts new rows)
+    def on_batch_extracted(batch_items: list[dict]):
+        nonlocal total_appended
+        if supabase_ready and batch_items:
+            appended = sync_batch_to_supabase(batch_items, session_sunk_names, "Tops")
+            total_appended += appended
+
+    # Step 3: Run full category and subcategory scrape with live appending
+    raw_df = await scrape_tops_entire_catalog(target_urls, on_batch_extracted=on_batch_extracted)
 
     if raw_df.is_empty():
         print("\n⚠️ No data collected from category scraping. Exiting.")
         return
 
-    print(f"\n--- Total Scraped: {len(raw_df)} unique records ---")
+    print(f"\n--- Total Scraped: {len(raw_df)} unique records in session ---")
 
-    # ---------- Transform & Clean ----------
-    df_prep = re_evaluate_price(raw_df)
-    df_transformed = parse_product_names(df_prep, "Tops")
-    df_final = df_transformed.unique(subset=["name"], maintain_order=True).select(CATALOG_COLUMNS)
+    # Step 4: Full session transform, deduplicate, and schema formatting
+    all_raw_items = raw_df.to_dicts()
+    df_final = prepare_catalog_dataframe(all_raw_items, "Tops")
 
     print("\n--- Sample Scraped Records (Head 15) ---")
     print(df_final.head(15))
 
-    # ---------- Export to Excel ----------
+    # Step 5: Final append pass for any remaining un-sunk items
+    if supabase_ready and not df_final.is_empty():
+        final_appended = sync_batch_to_supabase(all_raw_items, session_sunk_names, "Tops")
+        total_appended += final_appended
+
+    # Step 6: Export full deduplicated dataset to Excel
     output_filename = OUTPUT_DIR / f"tops_category_{today_date}.xlsx"
     df_final.write_excel(str(output_filename))
     print(f"\n✅ Successfully saved {len(df_final)} items to: {output_filename}")
 
-    # ---------- Sink to Supabase ----------
-    if sink_to_supabase and not df_final.is_empty():
-        sink_to_supabase(df_final, "price_catalog")
-
+    # Step 7: Summary Report & Verification
     print("\n" + "=" * 70)
-    print("Entire category scraping pipeline completed.")
+    print("🏁 ENTIRE CATEGORY SCRAPING PIPELINE COMPLETE")
     print("=" * 70)
+    print(f"  • Date: {today_date}")
+    print(f"  • Retailer: Tops")
+    print(f"  • Scraped in session: {len(df_final)} unique products")
+    print(f"  • Excel output file: {output_filename}")
+    if supabase_ready:
+        print(f"  • Appended into 'price_catalog' in this run: {total_appended} item(s)")
+        print(f"  • Database operation: APPEND (all existing table data preserved)")
+    else:
+        print("  • Supabase status: Offline / Skipped")
+    print("=" * 70 + "\n")
 
 
 def main():

@@ -76,6 +76,54 @@ PRODUCT_NAME_COLUMNS = [
     "product_id", "product_name", "category", "retailer", "date"
 ]
 
+# Destination table schemas with expected types and mandatory NOT NULL fields
+TABLE_SCHEMAS = {
+    "price_catalog": {
+        "required": ["date", "retailer", "name"],
+        "columns": CATALOG_COLUMNS,
+        "types": {
+            "date": pl.String,
+            "retailer": pl.String,
+            "brand": pl.String,
+            "name": pl.String,
+            "volume": pl.Float64,
+            "unit": pl.String,
+            "pack": pl.String,
+            "original_price": pl.Float64,
+            "promotion_price": pl.Float64,
+            "condition": pl.String,
+        }
+    },
+    "watchlist": {
+        "required": ["date", "retailer", "name"],
+        "columns": WATCHLIST_COLUMNS,
+        "types": {
+            "date": pl.String,
+            "retailer": pl.String,
+            "brand": pl.String,
+            "name": pl.String,
+            "volume": pl.Float64,
+            "unit": pl.String,
+            "pack": pl.String,
+            "original_price": pl.Float64,
+            "promotion_price": pl.Float64,
+            "condition": pl.String,
+            "url": pl.String,
+        }
+    },
+    "product_name": {
+        "required": ["product_id", "product_name"],
+        "columns": PRODUCT_NAME_COLUMNS,
+        "types": {
+            "product_id": pl.Int64,
+            "product_name": pl.String,
+            "category": pl.String,
+            "retailer": pl.String,
+            "date": pl.String,
+        }
+    }
+}
+
 
 def get_connection():
     """
@@ -194,20 +242,37 @@ def _sink_via_rest(
         batch = records[i:i + batch_size]
         batch_num = (i // batch_size) + 1
         resp = None
+        max_attempts = 3
+        last_err = None
 
-        try:
-            resp = requests.post(endpoint, headers=headers, json=batch, timeout=30)
-        except requests.exceptions.SSLError:
-            resp = requests.post(endpoint, headers=headers, json=batch, timeout=30, verify=False)
-        except Exception as req_ex:
-            print(f"❌ [Supabase REST Connection Error] Batch {batch_num} for table '{table_name}': {req_ex}")
-            raise req_ex
+        for attempt in range(1, max_attempts + 1):
+            try:
+                try:
+                    resp = requests.post(endpoint, headers=headers, json=batch, timeout=30)
+                except (requests.exceptions.SSLError, requests.exceptions.ConnectionError) as conn_err:
+                    if "SSL" in str(conn_err) or "CERTIFICATE_VERIFY_FAILED" in str(conn_err) or isinstance(conn_err, requests.exceptions.SSLError):
+                        resp = requests.post(endpoint, headers=headers, json=batch, timeout=30, verify=False)
+                    else:
+                        raise conn_err
 
-        if not resp.ok:
-            error_msg = resp.text.strip()
-            print(f"❌ [Supabase REST HTTP ERROR] Status {resp.status_code} on batch {batch_num} for table '{table_name}':")
-            print(f"   Response Payload: {error_msg}")
-            resp.raise_for_status()
+                if resp.ok:
+                    last_err = None
+                    break
+                else:
+                    error_msg = resp.text.strip()
+                    print(f"⚠️ [Supabase REST Warning] Attempt {attempt}/{max_attempts} - Status {resp.status_code} on batch {batch_num} for table '{table_name}': {error_msg}")
+                    last_err = requests.HTTPError(f"HTTP {resp.status_code}: {error_msg}")
+            except Exception as req_ex:
+                last_err = req_ex
+                print(f"⚠️ [Supabase REST Connection Warning] Attempt {attempt}/{max_attempts} for batch {batch_num} on table '{table_name}': {req_ex}")
+
+            if attempt < max_attempts:
+                import time
+                time.sleep(2 * attempt)
+
+        if last_err is not None:
+            print(f"❌ [Supabase REST Error] All {max_attempts} attempts failed for batch {batch_num} on table '{table_name}': {last_err}")
+            raise last_err
 
     print(f"✅ [Supabase REST] Successfully inserted {total} rows into '{table_name}'.")
     return True
@@ -242,6 +307,65 @@ def _sink_via_postgres(
             conn.close()
 
 
+def validate_destination_schema(
+    df: pl.DataFrame,
+    table_name: str
+) -> tuple[Optional[pl.DataFrame], list[str]]:
+    """
+    Validates DataFrame columns and datatypes against destination table schema specifications.
+    Ensures mandatory NOT NULL columns are present and casts each column to its expected data type.
+    """
+    table_key = table_name.lower().strip()
+    schema_spec = TABLE_SCHEMAS.get(table_key)
+
+    if not schema_spec:
+        # Dynamic fallback for unregistered tables
+        target_columns = [col for col in df.columns if col not in ("id", "created_at")]
+        return df.select(target_columns), target_columns
+
+    expected_cols = schema_spec["columns"]
+    required_cols = schema_spec.get("required", [])
+    expected_types = schema_spec.get("types", {})
+
+    # Check for mandatory NOT NULL columns
+    missing_required = [c for c in required_cols if c not in df.columns]
+    if missing_required:
+        print(f"❌ [Supabase Schema ERROR] Table '{table_name}' requires columns: {required_cols}")
+        print(f"   Missing mandatory column(s): {missing_required}")
+        print(f"   Available columns in DataFrame: {df.columns}")
+        return None, []
+
+    # Filter to expected columns present in df
+    available_cols = [c for c in expected_cols if c in df.columns]
+    if not available_cols:
+        print(f"❌ [Supabase Schema ERROR] No matching schema columns found for table '{table_name}'!")
+        print(f"   Expected schema columns: {expected_cols}")
+        print(f"   Available columns in DataFrame: {df.columns}")
+        return None, []
+
+    # Validate and cast each column to target datatype
+    cast_exprs = []
+    for col in available_cols:
+        tgt_type = expected_types.get(col)
+        if tgt_type == pl.Float64:
+            cast_exprs.append(pl.col(col).cast(pl.Float64, strict=False).alias(col))
+        elif tgt_type == pl.Int64:
+            cast_exprs.append(pl.col(col).cast(pl.Int64, strict=False).alias(col))
+        elif tgt_type == pl.String:
+            cast_exprs.append(pl.col(col).cast(pl.String).str.strip_chars().alias(col))
+        else:
+            cast_exprs.append(pl.col(col))
+
+    try:
+        validated_df = df.select(available_cols).with_columns(cast_exprs)
+    except Exception as cast_err:
+        print(f"❌ [Supabase Schema ERROR] Failed to cast DataFrame to target schema for '{table_name}': {cast_err}")
+        return None, []
+
+    print(f"📋 [Supabase Schema Validated] Table '{table_name}': {len(available_cols)}/{len(expected_cols)} column(s) verified, {len(validated_df)} row(s) checked.")
+    return validated_df, available_cols
+
+
 def sink_to_supabase(
     df: pl.DataFrame,
     table_name: str,
@@ -253,6 +377,7 @@ def sink_to_supabase(
     - 'watchlist'
     - 'product_name'
 
+    Validates destination schema and casts datatypes before inserting.
     Tries Supabase REST API first (SUPABASE_URL + SUPABASE_SECRET_KEY).
     Falls back to direct PostgreSQL (DATABASE_URL / SUPABASE_DB_PASSWORD) if REST is unavailable.
     Prints prominent error messages if the sink fails for any reason.
@@ -262,23 +387,12 @@ def sink_to_supabase(
         return False
 
     table_name = table_name.lower().strip()
-    if table_name == "price_catalog":
-        target_columns = CATALOG_COLUMNS
-    elif table_name == "watchlist":
-        target_columns = WATCHLIST_COLUMNS
-    elif table_name == "product_name":
-        target_columns = PRODUCT_NAME_COLUMNS
-    else:
-        target_columns = [col for col in df.columns if col not in ("id", "created_at")]
-
-    available_cols = [c for c in target_columns if c in df.columns]
-    if not available_cols:
-        print(f"❌ [Supabase ERROR] No matching target columns found for table '{table_name}'!")
-        print(f"   Target schema expected: {target_columns}")
-        print(f"   Available DataFrame columns: {df.columns}")
+    validated_df, available_cols = validate_destination_schema(df, table_name)
+    if validated_df is None or not available_cols:
+        print(f"❌ [Supabase ERROR] Schema and datatype validation failed for table '{table_name}'. Aborting sink.")
         return False
 
-    records = _prepare_records(df, table_name, available_cols)
+    records = _prepare_records(validated_df, table_name, available_cols)
     if not records:
         print(f"❌ [Supabase ERROR] No valid records prepared after cleaning for table '{table_name}'. Skipping.")
         return False
