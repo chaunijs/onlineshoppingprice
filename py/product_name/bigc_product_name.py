@@ -35,14 +35,22 @@ USE_SYSTEM_CHROME = os.getenv("USE_SYSTEM_CHROME", "true").lower() == "true"
 
 
 async def launch_browser(p):
-    """Launches Chromium with fallback to system Chrome."""
-    launch_kwargs = {
+    """Launches system Chrome when enabled, falling back to bundled Chromium."""
+    base_kwargs = {
         "headless": True,
-        "args": ["--disable-blink-features=AutomationControlled"]
+        "args": [
+            "--disable-blink-features=AutomationControlled",
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+        ],
     }
     if USE_SYSTEM_CHROME:
-        launch_kwargs["channel"] = "chrome"
-    return await p.chromium.launch(**launch_kwargs)
+        try:
+            return await p.chromium.launch(**base_kwargs, channel="chrome")
+        except Exception as e:
+            print(f"⚠️ System Chrome launch failed ({e}); falling back to bundled Chromium.")
+    return await p.chromium.launch(**base_kwargs)
 
 
 def extract_product_id_from_url(href: str) -> str | None:
@@ -55,13 +63,13 @@ def extract_product_id_from_url(href: str) -> str | None:
     if not href:
         return None
 
-    # BigC product URLs end with .<product_id> before query params
-    match = re.search(r'\.(\d+)(?:\?|$)', href)
+    # BigC product URLs end with .<product_id> before trailing slash, fragment, or query params
+    match = re.search(r'\.(\d+)(?:[/?#]|$)', href)
     if match:
         return match.group(1)
 
     # Fallback match for numeric suffix after dash or slash
-    match_fallback = re.search(r'[-/](\d+)(?:\?|$)', href)
+    match_fallback = re.search(r'[-/](\d+)(?:[/?#]|$)', href)
     return match_fallback.group(1) if match_fallback else None
 
 
@@ -146,12 +154,18 @@ async def scrape_bigc_product_names(category_urls: list[str]) -> pl.DataFrame:
                 except Exception as e:
                     print(f"⚠️ Page load notice (Page {page_num}): {e}")
 
-                # Scroll down to trigger dynamic loading of images and cards
-                for _ in range(3):
-                    await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                    await asyncio.sleep(1.5)
+                try:
+                    # Scroll down to trigger dynamic loading of images and cards
+                    for _ in range(3):
+                        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                        await asyncio.sleep(1.5)
 
-                html_content = await page.content()
+                    html_content = await page.content()
+                except Exception as e:
+                    print(f"⚠️ Page interaction/content error (Page {page_num}): {e}")
+                    if page.is_closed():
+                        page = await context.new_page()
+                    break
                 soup = BeautifulSoup(html_content, "html.parser")
 
                 # Find product card containers (each product is in a <li> inside main <ul>)
