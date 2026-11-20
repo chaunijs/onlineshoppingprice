@@ -31,8 +31,15 @@ jobs:
 
       - name: Install Playwright Browsers
         run: |
-          playwright install chromium
-          playwright install-deps
+          for attempt in 1 2 3; do
+            if playwright install chromium && \
+               playwright install-deps chromium; then
+              exit 0
+            fi
+            echo "Browser install attempt $attempt failed; retrying in 10s..."
+            sleep 10
+          done
+          exit 1
 
       - name: Run Product Name Orchestrator
         env:

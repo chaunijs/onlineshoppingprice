@@ -31,10 +31,17 @@ jobs:
 
       - name: Install Playwright & Patchright Browsers
         run: |
-          playwright install chromium
-          playwright install-deps
-          patchright install chromium
-          patchright install-deps
+          for attempt in 1 2 3; do
+            if playwright install chromium && \
+               playwright install-deps chromium && \
+               patchright install chromium && \
+               patchright install-deps chromium; then
+              exit 0
+            fi
+            echo "Browser install attempt $attempt failed; retrying in 10s..."
+            sleep 10
+          done
+          exit 1
 
       - name: Run Sequential Orchestrator
         env:
